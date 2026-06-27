@@ -1,0 +1,154 @@
+version: "3.9"
+
+# ── Networks ───────────────────────────────────────────────────────────────────
+networks:
+  rag_network:
+    driver: bridge
+
+# ── Volumes ────────────────────────────────────────────────────────────────────
+volumes:
+  postgres_data:
+    driver: local
+  mlflow_data:
+    driver: local
+  faiss_data:
+    driver: local
+  uploads_data:
+    driver: local
+  models_cache:
+    driver: local
+
+# ── Services ───────────────────────────────────────────────────────────────────
+services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: rag_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ragdb
+      POSTGRES_USER: raguser
+      POSTGRES_PASSWORD: ragpassword
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C --lc-ctype=C"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5433:5432"
+    networks:
+      - rag_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U raguser -d ragdb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ── MLflow Tracking Server ───────────────────────────────────────────────────
+  mlflow:
+    image: python:3.11-slim
+    container_name: rag_mlflow
+    restart: unless-stopped
+    command: sh -c "pip install mlflow --quiet && mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////mlflow/mlflow.db --default-artifact-root /mlflow/artifacts"
+    environment:
+      MLFLOW_BACKEND_STORE_URI: "postgresql://raguser:ragpassword@postgres:5432/ragdb"
+    volumes:
+      - mlflow_data:/mlflow/artifacts
+    ports:
+      - "5001:5000"
+    networks:
+      - rag_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  # ── RAG Application ──────────────────────────────────────────────────────────
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: rag_app
+    restart: unless-stopped
+    environment:
+      # Application
+      APP_ENV: production
+      DEBUG: "false"
+      SECRET_KEY: "${SECRET_KEY:-change-me-in-production-use-32-chars}"
+      API_V1_PREFIX: /api/v1
+
+      # Database
+      DATABASE_URL: "postgresql+asyncpg://raguser:ragpassword@postgres:5432/ragdb"
+      DATABASE_URL_SYNC: "postgresql://raguser:ragpassword@postgres:5432/ragdb"
+
+      # FAISS
+      FAISS_INDEX_PATH: /app/data/faiss_index
+      FAISS_INDEX_TYPE: IVFFlat
+
+      # Embeddings
+      DEFAULT_EMBEDDING_MODEL: "sentence-transformers/all-MiniLM-L6-v2"
+      EMBEDDING_CACHE_DIR: /app/data/models
+
+      # LLM
+      LLM_PROVIDER: "nvidia"
+      OPENAI_API_KEY: "sk-placeholder"
+      OPENAI_MODEL: "gpt-4o-mini"
+      NVIDIA_API_KEY: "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"
+      NVIDIA_MODEL: "openai/gpt-oss-20b"
+      NVIDIA_API_BASE: "https://integrate.api.nvidia.com/v1"
+
+      # MLflow
+      MLFLOW_TRACKING_URI: "http://mlflow:5000"
+      MLFLOW_EXPERIMENT_NAME: rag-genai-experiments
+
+      # Storage
+      UPLOAD_DIR: /app/data/uploads
+      PROCESSED_DIR: /app/data/processed
+
+      # Observability
+      LOG_LEVEL: INFO
+      LOG_FORMAT: json
+    volumes:
+      - faiss_data:/app/data/faiss_index
+      - uploads_data:/app/data/uploads
+      - models_cache:/app/data/models
+    ports:
+      - "8001:8000"
+    networks:
+      - rag_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 90s
+
+  # ── Database migration runner (runs once then exits) ─────────────────────────
+  migrator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: rag_migrator
+    command: alembic upgrade head
+    environment:
+      DATABASE_URL_SYNC: "postgresql://raguser:ragpassword@postgres:5432/ragdb"
+      DATABASE_URL: "postgresql+asyncpg://raguser:ragpassword@postgres:5432/ragdb"
+    networks:
+      - rag_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
